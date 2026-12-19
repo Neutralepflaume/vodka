@@ -18,6 +18,9 @@ Optional rustup toolchain for vodka.exe only (for example, stable).
 .PARAMETER SkipBuild
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
+.PARAMETER RadeonSourceCache
+For the Radeon translator fork, require the known source digest mismatch and
+use the runtime's source-keyed cache. Never relabel the upstream inventory.
 .PARAMETER SkipManifestCheck
 For packaging tests with dummy executables only. Requires -SkipBuild.
 .PARAMETER SkipInstaller
@@ -51,6 +54,7 @@ param(
     [switch]$AllowDirty,
     [string]$PgoProfdata,
     [string]$Toolchain,
+    [switch]$RadeonSourceCache,
     [switch]$SkipManifestCheck,
     [switch]$Help
 )
@@ -402,6 +406,9 @@ if ($SkipBuild) {
 }
 
 Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+if ($RadeonSourceCache -and ($SkipBuild -or $SkipManifestCheck)) {
+    throw 'RadeonSourceCache requires a fresh build and manifest validation.'
+}
 if (-not $SkipManifestCheck) {
     $cleanEnv = @{}
     foreach ($variable in Get-ChildItem Env: | Where-Object Name -Like 'LARP_*') {
@@ -409,6 +416,24 @@ if (-not $SkipManifestCheck) {
     }
     Invoke-Build $repo $cleanEnv {
         $PSNativeCommandUseErrorActionPreference = $false
+        if ($RadeonSourceCache) {
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = $exe
+            $info.Arguments = 'shader-key'
+            $info.UseShellExecute = $false
+            $info.RedirectStandardError = $true
+            $probe = [System.Diagnostics.Process]::Start($info)
+            try {
+                $diagnostic = $probe.StandardError.ReadToEnd().Trim()
+                $probe.WaitForExit()
+                if ($probe.ExitCode -ne 1 -or ($diagnostic -split '\r?\n')[-1] -cne 'Error: stale embedded translation manifest') {
+                    throw "Unexpected shader-key result ($($probe.ExitCode)): $diagnostic"
+                }
+                & $exe --version
+                Write-Host 'Radeon translator differs from upstream. Using source-keyed cache.'
+            } finally { $probe.Dispose() }
+            return
+        }
         & $exe shader-key
         if ($LASTEXITCODE -ne 0) {
             throw "vodka.exe shader-key failed (exit $LASTEXITCODE). The embedded translation manifest is stale or invalid. Regenerate it with shader-manifest and rebuild vodka.exe before packaging."
