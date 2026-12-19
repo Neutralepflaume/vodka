@@ -226,6 +226,10 @@ struct Heap<H = ID3D12Heap> {
 }
 
 impl<H> Heap<H> {
+    fn fit_for(&self, len: u64, gaps_only: bool) -> Option<(u64, u64)> {
+        if gaps_only && self.empty() { None } else { self.first_fit(len) }
+    }
+
     fn first_fit(&self, len: u64) -> Option<(u64, u64)> {
         if self.free_bytes < len {
             return None;
@@ -264,7 +268,12 @@ impl<H> Heap<H> {
 
 // Prefer the fullest heap that fits, retaining the first on ties. Once
 // a candidate fits, skip free-list scans that cannot improve on it.
+#[cfg(test)]
 fn fullest_fit<H>(heaps: &[Option<Heap<H>>], len: u64) -> Option<(usize, u64, u64)> {
+    fullest_fit_for(heaps, len, false)
+}
+
+fn fullest_fit_for<H>(heaps: &[Option<Heap<H>>], len: u64, gaps_only: bool) -> Option<(usize, u64, u64)> {
     let mut best = None;
     let mut least_free = u64::MAX;
     for (i, heap) in heaps.iter().enumerate() {
@@ -272,7 +281,7 @@ fn fullest_fit<H>(heaps: &[Option<Heap<H>>], len: u64) -> Option<(usize, u64, u6
         if best.is_some() && h.free_bytes >= least_free {
             continue;
         }
-        if let Some((at, n)) = h.first_fit(len) {
+        if let Some((at, n)) = h.fit_for(len, gaps_only) {
             best = Some((i, at, n));
             least_free = h.free_bytes;
             if least_free == len {
@@ -566,12 +575,12 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Only misses serialize, and only within the same kind.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, len: u64, gaps_only: bool) -> Option<(ID3D12Heap, usize, u64)> {
     let one = crate::perf_flags::heap_grow_one();
     // Some(None) is a refusal, not a request for more space.
     let available = || {
         let mut pool = pool(kind);
-        if let Some((i, at, n)) = fullest_fit(&pool.heaps, len)
+        if let Some((i, at, n)) = fullest_fit_for(&pool.heaps, len, gaps_only)
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.cut(at, n, len);
@@ -584,6 +593,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         (pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms())).then_some(None)
     };
+    if gaps_only {
+        return available()?.map(|(piece, _)| piece);
+    }
     let make = || {
         let made = grow(device, kind, len)?;
         let ahead = one && kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST;
@@ -840,10 +852,13 @@ mod tests {
             let mut heap = Heap {
                 heap: kind, size: 64, free: BTreeMap::from([(0, 64)]), free_bytes: 64, empty_since: Some(0),
             };
+            assert_eq!(heap.fit_for(16, true), None);
+            assert_eq!(heap.fit_for(16, false), Some((0, 64)));
             for len in [16, 32] {
                 let (at, n) = heap.first_fit(len).unwrap();
                 heap.cut(at, n, len);
             }
+            assert_eq!(heap.fit_for(16, true), Some((48, 16)));
             assert_eq!(heap.first_fit(17), None);
             assert_eq!(heap.empty_since, None);
             heap.give_back(0, 16);
@@ -1153,6 +1168,24 @@ mod tests {
         assert_eq!(snapshot(), occupied);
         drop(second);
         assert_eq!(snapshot(), free);
+        // The opt-in must neither grow the pool nor pin the last empty heap.
+        assert!(hash_buffer(&device, 4096).is_none());
+        assert_eq!(snapshot(), free);
+        let anchor = place(65536).expect("live allocation");
+        let partial = snapshot();
+        assert!(hash_buffer(&device, (256 << 10) + 1).is_none());
+        assert_eq!(snapshot(), partial);
+        let table = hash_buffer(&device, 4096);
+        if std::env::var("LARP_HASH_GAPS").as_deref() == Ok("1") {
+            assert!(table.is_some());
+            assert_eq!(snapshot().2, partial.2 - 65536);
+        } else {
+            assert!(table.is_none());
+        }
+        drop(table);
+        assert_eq!(snapshot(), partial);
+        drop(anchor);
+        assert_eq!(snapshot(), free);
     }
 
     #[test]
@@ -1286,11 +1319,39 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    place_buffer(device, kind, pool, size, state, flags, false)
+}
+
+/// Only the per-piece hashes, fully initialized on their first dispatch.
+/// Do not grow the pool or pin a completely empty heap for a small table.
+pub(crate) fn hash_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if size > 256 << 10 || !*ON.get_or_init(|| std::env::var("LARP_HASH_GAPS").as_deref() == Ok("1")) {
+        return None;
+    }
+    let buffer = place_buffer(
+        device, Kind::Card, crate::hostmem::Pool::Copies, size, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true,
+    )?;
+    crate::made::at("hash buffer in existing heap", size);
+    Some(buffer)
+}
+
+#[track_caller]
+fn place_buffer(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    gaps_only: bool,
+) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, len, gaps_only)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1393,7 +1454,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
         return None;
     }
     let kind = fixed_kind(kind, pool, len);
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, len, false)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }

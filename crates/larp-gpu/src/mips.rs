@@ -2804,8 +2804,15 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let available = heaps.saturating_sub(taken);
+        let mut free = available + going;
+        // A placed mip can be reused without another allocation. Leave a
+        // small hot set only while *actual* free space remains in the heaps.
+        // Bytes awaiting retirement are not available to the next upload.
+        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reuse = *REUSE.get_or_init(|| std::env::var("LARP_MIP_REUSE").as_deref() == Ok("1"));
+        let keep = if reuse { reuse_floor(self.limit, available, f.system.saturating_sub(f.used)) } else { 0 };
+        while free < asked && (keep == 0 || self.kept_bytes > keep) {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -2859,6 +2866,11 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Keep 32 MiB for incoming mips and 64 MiB of real DXGI headroom.
+fn reuse_floor(limit: u64, free: u64, headroom: u64) -> u64 {
+    limit.min(16 << 20).min(free.saturating_sub(32 << 20)).min(headroom.saturating_sub(64 << 20))
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
@@ -5195,6 +5207,19 @@ mod kept_limit_tests {
         let over = scan(f.target() + 1, false).unwrap();
         assert!(over);
         assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+    }
+
+    #[test]
+    fn mip_reuse_respects_cap_physical_space_and_dxgi_headroom() {
+        let mb = 1u64 << 20;
+        let floor = |cap: u64, free: u64, room: u64| super::reuse_floor(cap * mb, free * mb, room * mb) / mb;
+        assert_eq!(floor(0, 100, 100), 0);
+        assert_eq!(floor(1, 100, 100), 1);
+        assert_eq!(floor(128, 100, 100), 16);
+        assert_eq!(floor(128, 33, 100), 1);
+        assert_eq!(floor(128, 100, 66), 2);
+        assert_eq!(floor(128, 31, 100), 0);
+        assert_eq!(floor(128, 100, 0), 0);
     }
 
     #[test]

@@ -227,11 +227,16 @@ pub fn run(
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
-    let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    });
-    larp_shader::emit::set_host_nvidia(nvidia);
+    let host = |name: &str| {
+        std::env::var(name).ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        })
+    };
+    larp_shader::emit::set_host_nvidia(host("LARP_HOST_NVIDIA"));
+    // `LARP_HOST_AMD=1`: as on a Radeon, to look at what its players get (and
+    // put it through AMD's offline compiler) without one.
+    larp_shader::emit::set_host_amd(host("LARP_HOST_AMD"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -379,6 +384,16 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // Narrow offline ISA experiments before deduplication: containers with
+    // identical code can have different per-hash lowering rules.
+    if t.list {
+        static ONLY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(ids) = ONLY.get_or_init(|| std::env::var("LARP_TRANSLATE_ONLY").ok())
+            && !ids.split(',').any(|id| id.trim().eq_ignore_ascii_case(&hash))
+        {
+            return;
+        }
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;

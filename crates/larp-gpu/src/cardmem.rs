@@ -123,10 +123,25 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
+    /// of it, at least [`MARGIN_LEAST`], plus the optional extra reserve.
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        static EXTRA: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let extra = *EXTRA.get_or_init(|| {
+            std::env::var("LARP_CARD_EXTRA_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&mb| mb <= 600)
+                .unwrap_or(0) << 20
+        });
+        self.target_with_extra(extra)
+    }
+
+    fn target_with_extra(&self, extra: u64) -> u64 {
+        // CurrentUsage already includes untracked allocations. Apply the
+        // extra margin once, after selecting the lower of DXGI and launch cap.
+        let margin = (self.budget / 32).max(MARGIN_LEAST);
+        self.budget.saturating_sub(margin).saturating_sub(extra)
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -896,6 +911,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::TitleDemand as usize] -= kept;
     by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
     let named: u64 = by.iter().sum();
+    let pool_target = mb(f.target().saturating_sub(f.used.saturating_sub(named)));
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
@@ -913,7 +929,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required), pool target {pool_target} MB{heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
@@ -1268,6 +1284,16 @@ mod tests {
                 assert_eq!(adaptive_drop(p.level, 3), near_drop);
             }
         }
+    }
+
+    #[test]
+    fn extra_margin_tracks_windows_and_respects_the_launch_cap() {
+        let f = Figures { budget: 6400 << 20, system: 6912 << 20, used: 0 };
+        assert_eq!(f.target_with_extra(0), 6200 << 20);
+        assert_eq!(f.target_with_extra(600 << 20), 5600 << 20);
+        let low = Figures { budget: 6144 << 20, system: 6144 << 20, ..f };
+        assert_eq!(low.target_with_extra(600 << 20), 5352 << 20);
+        assert_eq!(Figures { system: 0, budget: 0, ..f }.target_with_extra(600 << 20), 0);
     }
 
     #[test]

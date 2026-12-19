@@ -568,6 +568,14 @@ pub(crate) struct Parts<'a> {
     pub mesh_stride: u32,
 }
 
+/// `LARP_PLACE_VALUES` (default on; `0`, `off` or `false` turns it off): on a
+/// Radeon card, a compute program that repeats much of its arithmetic in
+/// sibling branches makes it once (`super::bitcode::opt::values`).
+pub(crate) fn place_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PLACE_VALUES"))
+}
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
@@ -6482,7 +6490,12 @@ impl<'a> Lower<'a> {
         }
         let before = self.s.m.inst_count();
         let live = mode == F16Native::Live;
-        let r = if live {
+        static AMD_EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let r = if live && exact && host_is_amd()
+            && *AMD_EXACT.get_or_init(|| std::env::var("LARP_AMD_EXACT_F16").as_deref() == Ok("1"))
+        {
+            self.amd_exact_half(f)
+        } else if live {
             self.f16_short(f, rtz, exact)
         } else {
             self.f16_emulated(f, rtz)
@@ -6490,6 +6503,45 @@ impl<'a> Lower<'a> {
         let ops = (self.s.m.inst_count() - before) as u64;
         self.f16_sites.add(kind, exact, rtz, live, ops);
         r
+    }
+
+    /// Only for results already representable as a half, plus NaN and infinity.
+    /// The hardware rounding mode cannot affect finite normal results. Rebuild
+    /// the other cases so neither denormal flushing nor NaN canonicalisation
+    /// in the conversion can change their bits.
+    fn amd_exact_half(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let mask = self.s.m.i32(0x7fff_ffff);
+        let a = self.s.m.bin(c, Bin::And, x, mask);
+        let abs = self.as_float(a);
+        let normal = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[abs]);
+        // In [0.5, 1) a binary32 ULP is exactly 2^-24, one half subnormal.
+        // Adding the bias therefore puts its integer significand in bits 0..9.
+        let bias = self.s.m.f32(0x3f00_0000);
+        let biased = self.s.m.bin(c, Bin::ExactAdd, abs, bias);
+        let bits = self.as_int(biased);
+        let low = self.s.m.i32(0x3ff);
+        let den = self.s.m.bin(c, Bin::And, bits, low);
+        let min = self.s.m.i32(0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min);
+        let finite = self.s.m.select(c, small, den, normal);
+        let infinity = self.s.m.i32(0x7f80_0000);
+        let special = self.s.m.cmp(c, pred::IUGE, a, infinity);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let inf = self.s.m.i32(0x7c00);
+        let quiet = self.s.m.i32(0x7e00);
+        let base = self.s.m.select(c, is_nan, quiet, inf);
+        let shift = self.s.m.i32(13);
+        let payload = self.s.m.bin(c, Bin::LShr, a, shift);
+        let payload = self.s.m.bin(c, Bin::And, payload, low);
+        let exceptional = self.s.m.bin(c, Bin::Or, base, payload);
+        let magnitude = self.s.m.select(c, special, exceptional, finite);
+        let shift = self.s.m.i32(16);
+        let sign = self.s.m.bin(c, Bin::LShr, x, shift);
+        let high = self.s.m.i32(0x8000);
+        let sign = self.s.m.bin(c, Bin::And, sign, high);
+        self.s.m.bin(c, Bin::Or, magnitude, sign)
     }
 
     /// [`Self::f16_emulated`]'s result by a shorter sequence of operations D3D fixes

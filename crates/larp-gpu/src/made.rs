@@ -24,6 +24,10 @@ static MADE: Mutex<Option<HashMap<Site, (u64, u64)>>> = Mutex::new(None);
 /// the function this is called in (which is `#[track_caller]`).
 #[track_caller]
 pub(crate) fn at(what: &'static str, bytes: u64) {
+    // Avoid serializing allocation sites when no subscriber consumes the report.
+    if !log_allocations() && !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let site = (what, Location::caller());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();
@@ -52,7 +56,7 @@ pub(crate) fn log(frames: f64) {
     let [placed, given, lost, heaps, released] = crate::heaps::counts();
     let [paged, refused, views_waited, queue_waits] = crate::residency::async_counts();
     let [cpu_wait_us, gate_us, gate_busy, peak_pending] = crate::residency::timing_counts();
-    tracing::debug!(
+    let report = || format!(
         "host objects made a frame: {:.1} ({:.2} MB) at {} places: {}; buffers placed in heaps of ours since the start: \
          {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start); \
          textures made resident by the paging queue: {paged} ({refused} refused, {views_waited} views waited, \
@@ -64,4 +68,14 @@ pub(crate) fn log(frames: f64) {
         sites.len(),
         said.join(", ")
     );
+    if log_allocations() {
+        tracing::info!("{}", report());
+    } else {
+        tracing::debug!("{}", report());
+    }
+}
+
+pub(crate) fn log_allocations() -> bool {
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| std::env::var("LARP_LOG_ALLOCATIONS").as_deref() == Ok("1"))
 }

@@ -87,7 +87,7 @@ pub(crate) fn pixel_wave_skip_enabled() -> bool {
             .ok()
             .as_deref()
             .map(str::trim)
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+            .is_none_or(|v| !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")))
     })
 }
 

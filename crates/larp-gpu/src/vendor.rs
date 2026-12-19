@@ -91,8 +91,8 @@ impl TranslatorPolicy {
                 Ok("0") => false,
                 _ => native_amd,
             },
-            loop_exit: enabled("LARP_LOOP_EXIT"),
-            uniform_first_lane: enabled("LARP_UNIFORM_FIRST_LANE"),
+            loop_exit: !read("LARP_LOOP_EXIT").is_ok_and(|v| v.trim() == "0"),
+            uniform_first_lane: !read("LARP_UNIFORM_FIRST_LANE").is_ok_and(|v| v.trim() == "0"),
             // #1928 and VGLALALA's vodka-rdna #87: native glass only.
             kill_exclusions: if native_amd && family != GpuFamily::Rdna2 {
                 &[0xc5d4_ff74_b695_d1f2]
@@ -327,7 +327,7 @@ impl HostPolicy {
             driver = driver.as_deref(), quirks = %active.join(","),
             worker_cap = self.pipeline_worker_cap, LARP_AMD_GLASS_PREPASS = self.glass_setting,
             kills_go_on = emit::kills_go_on_key().as_deref().unwrap_or("off"),
-            shader_opt = emit::shader_opt(), float_bits = emit::host_float_bits(),
+            shader_opt = emit::shader_opt_base(), float_bits = emit::host_float_bits(),
             "host device: vendor policy"
         );
     }

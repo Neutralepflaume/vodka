@@ -439,6 +439,32 @@ mod tests {
         (v as f32).to_bits() | sign
     }
 
+    #[test]
+    fn amd_exact_pack_preserves_all_half_patterns_and_quiets_nans() {
+        // Model the emitted selections. Only normal, exactly representable
+        // magnitudes rely on the native conversion, modelled here by IEEE RTZ.
+        let pack = |x: u32| {
+            let a = x & 0x7fff_ffff;
+            let sign = (x >> 16) & 0x8000;
+            let magnitude = match a {
+                0..0x3880_0000 => (f32::from_bits(a) + 0.5).to_bits() & 0x3ff,
+                0x7f80_0000 => 0x7c00,
+                0x7f80_0001.. => 0x7e00 | ((a >> 13) & 0x3ff),
+                _ => ieee(a, true),
+            };
+            sign | magnitude
+        };
+        for h in 0..=0xffff {
+            let x = widen(h);
+            for rtz in [false, true] {
+                assert_eq!(pack(x), short(x, rtz, true), "half {h:04x}");
+            }
+        }
+        for x in [0x7f80_0001, 0xff80_0001, 0x7fff_ffff, 0xffff_ffff] {
+            assert_eq!(pack(x), short(x, false, true));
+        }
+    }
+
     /// IEEE binary16 of the f32 `x`, from its exact value in f64: to nearest
     /// even, or toward zero (`rtz`: an overflow gives the largest half). As the
     /// console narrows: an f32 denormal reads as zero; a NaN keeps the top of

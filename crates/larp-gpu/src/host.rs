@@ -481,8 +481,8 @@ impl<L> CopyBatch<L> {
         self.counts.iter().skip(1).step_by(2).sum()
     }
 
-    fn flush_early(&self) -> bool {
-        self.pending_bytes() >= EARLY_COPY_BYTES
+    fn flush_early(&self, threshold: u64) -> bool {
+        self.open.is_some() && self.pending_bytes() >= threshold
     }
 
     fn contains(&self, class: CopyClass) -> bool {
@@ -496,6 +496,27 @@ impl<L> CopyBatch<L> {
         }
     }
 }
+
+// Only move the existing publication point. Both phases retain the same
+// tile waits, submission lifetime and final queue dependencies.
+fn early_copy_threshold(kib: Option<&str>) -> u64 {
+    match kib.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => 1,
+        Some(kib @ 1..=2048) => kib << 10,
+        _ => EARLY_COPY_BYTES,
+    }
+}
+
+fn early_copy_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| early_copy_threshold(std::env::var("LARP_COPY_EARLY_KB").ok().as_deref()))
+}
+
+// Hash table requests only: placed, eligible but unplaced, above the size limit.
+static HASH_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HASH_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+static EARLY_SENDS: AtomicU64 = AtomicU64::new(0);
 
 impl CopyBatch {
     fn record<R: std::borrow::Borrow<ID3D12Resource>>(&mut self, host: &Host, copies: &[CopyUp<R>], behind_tiles: bool) {
@@ -614,7 +635,17 @@ mod copy_span_tests {
 
     #[test]
     fn copy_batch_defers_small_uploads_but_publishes_large_early_dma() {
-        for (bytes, expected) in [(EARLY_COPY_BYTES - 1, 1), (EARLY_COPY_BYTES, 2)] {
+        for (setting, bytes, expected) in [
+            (None, EARLY_COPY_BYTES - 1, 1),
+            (None, EARLY_COPY_BYTES, 2),
+            (Some("16"), 16383, 1),
+            (Some("16"), 16384, 2),
+            (Some("0"), 8, 2),
+            (Some("invalid"), 8, 1),
+            (Some("256"), 262144, 2),
+            (Some("2049"), 8, 1),
+        ] {
+            let threshold = super::early_copy_threshold(setting);
             let mut batch = CopyBatch::new();
             let mut sends = 0;
             for (class, len) in [(CopyClass::Pieces, bytes), (CopyClass::Heap, 8)] {
@@ -623,7 +654,7 @@ mod copy_span_tests {
                 }, class == CopyClass::Pieces, || (), |_, _, _, _, _| class);
                 if class == CopyClass::Pieces {
                     assert_eq!(batch.pending_bytes(), bytes);
-                    if batch.flush_early() {
+                    if batch.flush_early(threshold) {
                         batch.flush_with(|_, tiled, _| { assert!(tiled); sends += 1; });
                     }
                 }
@@ -774,6 +805,20 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    let early = EARLY_SENDS.swap(0, Ordering::Relaxed);
+    if crate::made::log_allocations() {
+        tracing::info!(
+            hash_placed = n(HASH_COUNTS[0].swap(0, Ordering::Relaxed)),
+            hash_unplaced = n(HASH_COUNTS[1].swap(0, Ordering::Relaxed)),
+            hash_large = n(HASH_COUNTS[2].swap(0, Ordering::Relaxed)),
+            hash_placed_bytes = n(HASH_BYTES[0].swap(0, Ordering::Relaxed)),
+            hash_unplaced_bytes = n(HASH_BYTES[1].swap(0, Ordering::Relaxed)),
+            hash_large_bytes = n(HASH_BYTES[2].swap(0, Ordering::Relaxed)),
+            threshold = early_copy_bytes(), early = n(early), lists = n(c[COPY_LIST_COUNT]),
+            signals = n(c[COPY_SIGNAL_COUNT]), waits = n(waits[1]), pieces_mb = w.1,
+            objects_mb = o.1, heap_mb = h.1, taken_mb = t.1, "copy scheduling per frame"
+        );
+    }
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
@@ -5479,14 +5524,26 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
         let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
-        SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
-        give_chunks_to(chunks, &SPARE, &ALIVE);
+        return_chunks(chunks, &SPARE, &ALIVE, Some(cap));
     }
 }
 
+#[cfg(test)]
 fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
+    return_chunks(chunks, pool, alive, None);
+}
+
+fn return_chunks<T>(
+    chunks: &mut Vec<(T, u64)>,
+    pool: &Mutex<Spare<T>>,
+    alive: &[AtomicU64; 8],
+    cap: Option<u64>,
+) {
     {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cap) = cap {
+            spare.cap = cap;
+        }
         let (count, bytes) = (chunks.len(), spare.bytes);
         spare.give(chunks);
         SPARE_CARD_BYTES.store(spare.card_bytes, Ordering::Relaxed);
@@ -11902,7 +11959,14 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let placed = crate::heaps::hash_buffer(&self.device, bytes);
+                if crate::made::log_allocations() {
+                    let bucket = if bytes > 256 << 10 { 2 } else { usize::from(placed.is_none()) };
+                    HASH_COUNTS[bucket].fetch_add(1, Ordering::Relaxed);
+                    HASH_BYTES[bucket].fetch_add(bytes, Ordering::Relaxed);
+                }
+                let before = placed.or_else(|| self.uav_buffer(Pool::Copies, bytes))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -13827,8 +13891,9 @@ impl Host {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
             }
-            // Only large DMA is worth starting during CPU preparation.
-            if copy_batch.flush_early() {
+            // Overlap ready uploads with the CPU work below.
+            if copy_batch.flush_early(early_copy_bytes()) {
+                EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
                 copy_batch.publish(self, this_submission);
             }
         }
@@ -19798,6 +19863,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let start = crate::made::log_allocations().then(std::time::Instant::now);
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             if let Some(device) = enhanced {
@@ -19825,6 +19891,9 @@ impl Host {
                 b.Map(0, None, Some(&mut data))
             })
         };
+        if let Some(ms) = start.map(|t| t.elapsed().as_millis()).filter(|&ms| ms >= 20) {
+            tracing::info!(ms = ms as u64, size, "slow GPU upload buffer creation and mapping");
+        }
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {

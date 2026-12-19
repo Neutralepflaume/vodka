@@ -604,6 +604,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/key.rs", "manifest", "TABLE", Memo),
     ("emit/key.rs", "module", "FACTS", Setting("facts")),
     ("emit/key.rs", "module", "SETTINGS_GEN", Memo),
+    ("emit/lower.rs", "place_values", "ON", EnvCache("LARP_PLACE_VALUES")),
     ("emit/lower.rs", "tls", "PROMOTE_CBVS_DISABLED", ThreadScope),
     ("emit/lower.rs", "tls", "ABI_SHRINK", ThreadScope),
     (
@@ -692,6 +693,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         "MODE",
         EnvCache("LARP_PROMOTE_CBVS"),
     ),
+    ("emit/lower.rs", "f16_bits", "AMD_EXACT", EnvCache("LARP_AMD_EXACT_F16")),
     ("emit/lower.rs", "valu_op", "LOCAL", EnvCache("LARP_LOCAL_LANE_READS")),
     (
         "emit/meshexact.rs",
@@ -706,7 +708,9 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/mod.rs", "loop_limit", "LIMIT", EnvCache("LARP_SHADER_LOOP_LIMIT")),
     ("emit/mod.rs", "loop_report", "ON", EnvCache("LARP_LOOP_REPORT")),
     ("emit/mod.rs", "module", "RX_9000", Setting("rx9000")),
-    ("emit/mod.rs", "shader_opt", "PASSES", EnvCache("LARP_SHADER_OPT")),
+    ("emit/mod.rs", "shader_opt_passes", "PASSES", EnvCache("LARP_SHADER_OPT")),
+    ("emit/mod.rs", "disabled_reuse", "RULES", EnvCache("LARP_AMD_DISABLE_REUSE")),
+    ("emit/mod.rs", "fast_fp_listed", "LIST", EnvCache("LARP_AMD_FAST_FP_LIST")),
     ("emit/mod.rs", "kills_go_on_read", "ASKED", EnvCache("LARP_KILLS_GO_ON")),
     ("emit/mod.rs", "tls", "FELL_BACK", ThreadScope),
     ("emit/mod.rs", "kept_text", "KEPT", Memo),
