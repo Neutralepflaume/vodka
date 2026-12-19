@@ -1,0 +1,59 @@
+name: Radeon 0.8.1 Windows release
+on:
+  push:
+    branches: [radeon-0.8.1-rx6600]
+    paths: [.github/workflows/radeon-081.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'Neutralepflaume/vodka'
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@11.21.0
+      - run: .\scripts\build-release.ps1 -SkipInstaller
+      - name: Package Radeon starter and core
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'portable'
+          Expand-Archive dist\vodka-win64.zip $dir
+          Copy-Item scripts\VODKA-Radeon.cmd,RADEON.md $dir
+          New-Item out -ItemType Directory | Out-Null
+          Copy-Item "$dir\vodka.exe" out
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::CreateFromDirectory($dir, "$PWD\out\vodka-081-radeon-win64.zip")
+          Get-ChildItem out -File | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash)  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content SHA256SUMS.txt -Encoding ascii
+          Move-Item SHA256SUMS.txt out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radeon
+          path: out/
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: radeon
+      - run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create "radeon-v0.8.1-r$GITHUB_RUN_NUMBER" vodka.exe vodka-081-radeon-win64.zip SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "VODKA 0.8.1 Radeon RX 6600 (community build $GITHUB_RUN_NUMBER)" \
+            --notes "For the tested profile extract the ZIP, run VODKA-Radeon.cmd and set the stream budget to 1400 MB. See RADEON.md for measurements and limitations. The separate vodka.exe requires matching 0.8.1 runtime files and shaders. No game files included."
+        env:
+          GH_TOKEN: ${{ github.token }}
